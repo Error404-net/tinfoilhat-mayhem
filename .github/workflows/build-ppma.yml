@@ -152,14 +152,13 @@ jobs:
           docker run -e VERSION_STRING=${{ steps.fwver.outputs.version }} -i \
             -v "${{ github.workspace }}/mayhem:/havoc" portapack-dev
 
-      - name: Collect tinfoilhat.ppma + web viewer
+      - name: Collect tinfoilhat.ppma
         run: |
           set -euo pipefail
           src=$(find mayhem/build/firmware/application -name 'tinfoilhat.ppma' | head -1)
           test -n "$src"
           mkdir -p out
           cp "$src" out/tinfoilhat.ppma
-          cp app/external/tinfoilhat/viewer.html out/viewer.html  # drop next to CSVs in SD /TESTS/
           ls -l out
 
       # Gate: replay the exact v2.4.0 run_external_app() copy loops against the
@@ -176,7 +175,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tinfoilhat-ppma
-          path: out/*
+          path: out/tinfoilhat.ppma
 
       - name: Attach to release (CalVer tags only)
         if: startsWith(github.ref, 'refs/tags/')
@@ -187,8 +186,6 @@ jobs:
             ## Install
 
             1. Drop `tinfoilhat.ppma` into `/APPS/` on your PortaPack SD card
-            2. Drop `viewer.html` into `/TESTS/` on your PortaPack SD card
-            3. Boot → Games menu → **Tinfoil Hat**
+            2. Boot → Games menu → **Tinfoil Hat**
           files: |
             out/tinfoilhat.ppma
-            out/viewer.html
