@@ -169,6 +169,26 @@ jobs:
           done
           ls -l out
 
+      # Decode the last captured M0 Guru Meditation crash straight into the build
+      # log, so no local toolchain / artifact round-trip is needed. Firmware code
+      # (0x0007xxxx) is NOT relocated, so its address resolves directly in the M0
+      # application ELF. Addresses below are from test/m0crash10aug.jpg --
+      # UPDATE them if a new crash photo has different pc/lr/r12 values.
+      - name: Decode last known crash (M0 Guru Meditation)
+        if: always()
+        run: |
+          set -uo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq binutils-arm-none-eabi
+          elf=out/application.elf
+          if [ ! -f "$elf" ]; then echo "no application.elf collected; skipping"; exit 0; fi
+          echo "== crash addrs from test/m0crash10aug.jpg: pc=0x0007DA0C r12=0x0007D9DC lr=0x10084935 =="
+          echo "-- addr2line (function + source) --"
+          arm-none-eabi-addr2line -f -C -i -e "$elf" 0x0007DA0C 0x0007D9DC || true
+          echo "-- nearest symbols (nm) --"
+          arm-none-eabi-nm -nC "$elf" | awk '$1<="0007da0c"' | tail -8 || true
+          echo "-- disassembly around the faulting firmware code --"
+          arm-none-eabi-objdump -d -C --start-address=0x0007d9c0 --stop-address=0x0007da60 "$elf" || true
+
       # Gate: replay the exact v2.4.0 run_external_app() copy loops against the
       # artifact we're about to ship and fail the build if the checksum is bad
       # OR the app's own memory region overlaps the M4 baseband scratch window
