@@ -53,8 +53,8 @@ bool write_csv(const std::filesystem::path& path, const TestData& data) {
 }
 
 std::string save_test_csv(const TestData& data) {
-    ensure_directory(u"TESTS");
-    auto path = next_filename_matching_pattern(u"TESTS/TH_????.csv");
+    ensure_directory(u"Tinfoil-Res");
+    auto path = next_filename_matching_pattern(u"Tinfoil-Res/TH_????.csv");
     if (path.empty()) return "";
     if (!write_csv(path, data)) return "";
     return path.filename().string();

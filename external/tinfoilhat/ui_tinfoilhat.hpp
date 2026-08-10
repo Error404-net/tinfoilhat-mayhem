@@ -71,7 +71,7 @@ class ChartWidget : public Widget {
 // ── Shared helpers (defined in .cpp) ────────────────────────────────────────
 // dB reading -> value with calibration applied.
 float apply_calibration(int32_t max_db);
-// Save a TestData to TESTS/TH_????.csv; returns the saved filename ("" on fail).
+// Save a TestData to Tinfoil-Res/TH_????.csv; returns the saved filename ("" on fail).
 std::string save_test_csv(const TestData& data);
 
 // ── Menu (app entry) ────────────────────────────────────────────────────────
