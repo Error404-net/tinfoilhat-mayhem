@@ -152,13 +152,21 @@ jobs:
           docker run -e VERSION_STRING=${{ steps.fwver.outputs.version }} -i \
             -v "${{ github.workspace }}/mayhem:/havoc" portapack-dev
 
-      - name: Collect tinfoilhat.ppma
+      - name: Collect tinfoilhat.ppma (+ ELF/map for crash decoding)
         run: |
           set -euo pipefail
           src=$(find mayhem/build/firmware/application -name 'tinfoilhat.ppma' | head -1)
           test -n "$src"
           mkdir -p out
           cp "$src" out/tinfoilhat.ppma
+          # The M0 application ELF + linker map are needed to decode M0 Guru
+          # Meditation crashes (addresses shift every build, so keep the exact
+          # ones that produced THIS .ppma). Decode with, e.g.:
+          #   arm-none-eabi-addr2line -e application.elf 0x0007DA0C 0x10084935
+          for f in application.elf application.map; do
+            m=$(find mayhem/build/firmware/application -name "$f" | head -1 || true)
+            [ -n "$m" ] && cp "$m" "out/$f" || echo "warning: $f not found"
+          done
           ls -l out
 
       # Gate: replay the exact v2.4.0 run_external_app() copy loops against the
@@ -175,7 +183,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: tinfoilhat-ppma
-          path: out/tinfoilhat.ppma
+          path: |
+            out/tinfoilhat.ppma
+            out/application.elf
+            out/application.map
 
       - name: Attach to release (CalVer tags only)
         if: startsWith(github.ref, 'refs/tags/')
