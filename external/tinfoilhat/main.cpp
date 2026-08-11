@@ -1,13 +1,17 @@
 /*
  * Tinfoil Hat Competition — Mayhem external app registration.
  *
+ * STAGE 1 (rewrite/minimal-app): the smallest possible external app — one View
+ * with a title + Back button, no baseband, no STL, no radio. The goal is to
+ * prove the external-app load/link path works on-device before adding any RF
+ * functionality back. See the staged plan in the branch description.
+ *
  * Builds to tinfoilhat.ppma. Copy it to the SD card's /APPS/ folder; it appears
  * in the Games menu. No firmware reflash required.
  */
 // Include order matters: external_app.hpp must come LAST. It depends on
 // app_location_t (from standalone_app.hpp) which only gets pulled in through
-// ui_navigation.hpp's own include chain — so ui_navigation.hpp has to be seen
-// first. Mirrors external/level/main.cpp.
+// ui_navigation.hpp's own include chain. Mirrors external/level/main.cpp.
 #include "ui.hpp"
 #include "ui_tinfoilhat.hpp"
 #include "ui_navigation.hpp"
@@ -15,7 +19,7 @@
 
 namespace ui::external_app::tinfoilhat {
 void initialize_app(ui::NavigationView& nav) {
-    nav.push<TinfoilHatMenuView>();
+    nav.push<TinfoilHatView>();
 }
 }  // namespace ui::external_app::tinfoilhat
 
@@ -32,25 +36,6 @@ application_information_t _application_information_tinfoilhat = {
     /*.bitmap_data = */
     {
         // 16x16 1bpp classic tinfoil hat: pyramid cone + brim + oval head.
-        // Bit order: LSB of each byte = leftmost pixel in that 8-col group.
-        // Col 0-7 in byte[0], col 8-15 in byte[1].
-        //
-        // .......X........  single-pixel tip  (col 7)
-        // ......XXX.......  3 wide            (cols 6-8)
-        // .....XXXXX......  5 wide            (cols 5-9)
-        // ....XXXXXXX.....  7 wide            (cols 4-10)
-        // ...XXXXXXXXX....  9 wide            (cols 3-11)
-        // ..XXXXXXXXXXX...  11 wide           (cols 2-12)
-        // .XXXXXXXXXXXXX..  13 wide           (cols 1-13)
-        // XXXXXXXXXXXXXXXX  full brim         (cols 0-15)
-        // ................  gap
-        // ....XXXXXXXX....  head top          (cols 4-11)
-        // ...XXXXXXXXXX...  head              (cols 3-12)
-        // ...XXXXXXXXXX...  head              (cols 3-12)
-        // ....XXXXXXXX....  head bottom       (cols 4-11)
-        // ................  (empty rows)
-        // ................
-        // ................
         0x80, 0x00,
         0xC0, 0x01,
         0xE0, 0x03,
@@ -71,7 +56,10 @@ application_information_t _application_information_tinfoilhat = {
     /*.menu_location = */ app_location_t::GAMES,
     /*.desired_menu_position = */ -1,
 
-    /*.m4_app_tag = */ {'P', 'N', 'F', 'M'},  // NFM audio baseband (RSSI source)
-    /*.m4_app_offset = */ 0x00000000,         // filled at compile time
+    // STAGE 1: no bundled baseband. A zero tag makes export_external_apps.py skip
+    // appending an M4 image, so the app loads at 0x10080000 (not pushed above an
+    // 18 KB baseband into the M4 scratch window). Radio comes back in a later stage.
+    /*.m4_app_tag = */ {0, 0, 0, 0},
+    /*.m4_app_offset = */ 0x00000000,
 };
 }
