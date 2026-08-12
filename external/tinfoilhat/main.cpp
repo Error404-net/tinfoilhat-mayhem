@@ -19,7 +19,7 @@
 
 namespace ui::external_app::tinfoilhat {
 void initialize_app(ui::NavigationView& nav) {
-    nav.push<TinfoilHatView>();
+    nav.push<TinfoilHatMenuView>();
 }
 }  // namespace ui::external_app::tinfoilhat
 
