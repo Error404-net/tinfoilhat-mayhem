@@ -13,6 +13,9 @@
 
 #include "app_settings.hpp"
 #include "file.hpp"
+#include "message.hpp"
+#include "radio_state.hpp"
+#include "receiver_model.hpp"
 #include "tinfoilhat_logic.hpp"
 #include "ui.hpp"
 #include "ui_navigation.hpp"
@@ -23,6 +26,12 @@
 namespace ui::external_app::tinfoilhat {
 
 namespace thl = ::ui::external_app::tinfoilhat;
+
+// ponytail: settle/avg counts are stat-message windows, not ms — tune on real
+// hardware if readings are noisy. Calibration cancels in baseline-hat (cosmetic).
+static constexpr uint8_t SETTLE_MSGS = 3;
+static constexpr uint8_t AVG_MSGS = 4;
+static constexpr float CALIBRATION_OFFSET_DB = 0.f;
 
 // ── Reusable dual-bar chart over a ScanData (baseline vs hat per frequency) ──
 class ChartWidget : public Widget {
@@ -54,8 +63,70 @@ class TinfoilHatMenuView : public View {
     Text title_{{0, 24, screen_width, 16}, "TINFOIL HAT"};
     Button btn_start_{{16, 70, screen_width - 32, 36}, "Start Test"};
     Button btn_settings_{{16, 120, screen_width - 32, 36}, "Settings"};
-    Text lbl_note_{{0, 176, screen_width, 16}, "stage 2: synthetic scan"};
+    Text lbl_note_{{0, 176, screen_width, 16}, "Results -> viewer.html"};
     Button btn_back_{{16, 230, screen_width - 32, 36}, "Back"};
+};
+
+// ── Scan (category select -> baseline -> hat), driven by the stat message pump ─
+class TinfoilHatScanView : public View {
+   public:
+    TinfoilHatScanView(NavigationView& nav);
+    ~TinfoilHatScanView();
+    void focus() override;
+    std::string title() const override { return "TinfoilHat"; }
+
+   private:
+    enum class Step { Setup, ScanBaseline, HatPrompt, ScanHat, Done };
+
+    NavigationView& nav_;
+    RxRadioState radio_state_{};
+
+    int32_t lna_gain_{32};
+    int32_t vga_gain_{32};
+    int32_t rf_amp_{0};
+    int32_t freq_set_{0};
+
+    app_settings::SettingsManager settings_{
+        "tinfoilhat",
+        app_settings::Mode::RX,
+        {{"lna"sv, &lna_gain_},
+         {"vga"sv, &vga_gain_},
+         {"amp"sv, &rf_amp_},
+         {"freq_set"sv, &freq_set_}}};
+
+    ScanData data_{};
+    Step step_{Step::Setup};
+    size_t idx_{0};
+    uint8_t settle_count_{0};
+    int32_t avg_accum_{0};
+    uint8_t avg_count_{0};
+    bool scanning_{false};
+
+    void configure_radio();
+    void begin_phase(bool baseline);
+    void tune_current();
+    void on_stats(const ChannelStatistics& stats);
+    void on_ok();
+    void update_ui_for_step();
+
+    Text lbl_step_{{0, 20, screen_width, 16}, ""};
+    Text lbl_prompt1_{{0, 48, screen_width, 16}, ""};
+    Text lbl_prompt2_{{0, 66, screen_width, 16}, ""};
+    OptionsField field_category_{
+        {8, 100},
+        8,
+        {{"Classic", 0}, {"Hybrid", 1}}};
+    ProgressBar progress_{{8, 140, screen_width - 16, 16}};
+    Text lbl_freq_{{0, 166, screen_width, 16}, ""};
+    Text lbl_power_{{0, 186, screen_width, 16}, ""};
+    Button btn_ok_{{8, 260, 104, 40}, "OK"};
+    Button btn_cancel_{{128, 260, 104, 40}, "Cancel"};
+
+    MessageHandlerRegistration message_handler_stats_{
+        Message::ID::ChannelStatistics,
+        [this](const Message* const p) {
+            this->on_stats(static_cast<const ChannelStatisticsMessage*>(p)->statistics);
+        }};
 };
 
 // ── Results (chart + CSV save) ──────────────────────────────────────────────

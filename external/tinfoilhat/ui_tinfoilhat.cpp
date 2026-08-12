@@ -6,12 +6,14 @@
  */
 #include "ui_tinfoilhat.hpp"
 
+#include "baseband_api.hpp"
 #include "portapack.hpp"
 #include "rtc_time.hpp"
 #include "string_format.hpp"
 #include "ui_font_fixed_8x16.hpp"
 
 #include <algorithm>
+#include <cstdio>
 
 using namespace portapack;
 
@@ -126,26 +128,163 @@ TinfoilHatMenuView::TinfoilHatMenuView(NavigationView& nav)
     : nav_{nav} {
     add_children({&title_, &btn_start_, &btn_settings_, &lbl_note_, &btn_back_});
 
-    btn_start_.on_select = [this](Button&) {
-        // STAGE 2: synthetic sweep (no radio) — a deterministic pattern so the
-        // full Results/CSV/chart path is exercised. Replaced by the real
-        // baseband sweep in Stage 3.
-        ScanData d{};
-        d.load_freqs(false);
-        std::snprintf(d.contestant, sizeof(d.contestant), "%s", "demo");
-        for (size_t i = 0; i < d.count; ++i) {
-            d.baseline_db[i] = -40.f - (float)(i % 20);
-            d.hat_db[i] = d.baseline_db[i] - (5.f + (float)(d.freqs[i] % 30));
-            d.valid[i] = true;
-        }
-        nav_.push<TinfoilHatResultsView>(std::move(d), true);
-    };
+    btn_start_.on_select = [this](Button&) { nav_.push<TinfoilHatScanView>(); };
     btn_settings_.on_select = [this](Button&) { nav_.push<TinfoilHatSettingsView>(); };
     btn_back_.on_select = [this](Button&) { nav_.pop(); };
 }
 
 void TinfoilHatMenuView::focus() {
     btn_start_.focus();
+}
+
+// ── Scan ────────────────────────────────────────────────────────────────────
+TinfoilHatScanView::TinfoilHatScanView(NavigationView& nav)
+    : nav_{nav} {
+    add_children({&lbl_step_, &lbl_prompt1_, &lbl_prompt2_, &field_category_, &progress_,
+                  &lbl_freq_, &lbl_power_, &btn_ok_, &btn_cancel_});
+
+    data_.load_freqs(freq_set_ == 1);
+
+    btn_ok_.on_select = [this](Button&) { on_ok(); };
+    btn_cancel_.on_select = [this](Button&) { nav_.pop(); };
+
+    update_ui_for_step();
+}
+
+TinfoilHatScanView::~TinfoilHatScanView() {
+    receiver_model.disable();
+    baseband::shutdown();
+}
+
+void TinfoilHatScanView::focus() {
+    btn_ok_.focus();
+}
+
+void TinfoilHatScanView::configure_radio() {
+    baseband::run_image(portapack::spi_flash::image_tag_nfm_audio);
+    receiver_model.set_modulation(ReceiverModel::Mode::NarrowbandFMAudio);
+    receiver_model.set_nbfm_configuration(2);  // 16k; sets sampling_rate+bandwidth internally
+    receiver_model.set_lna(lna_gain_);
+    receiver_model.set_vga(vga_gain_);
+    receiver_model.set_rf_amp(rf_amp_ != 0);
+    receiver_model.enable();
+}
+
+void TinfoilHatScanView::tune_current() {
+    receiver_model.set_target_frequency((rf::Frequency)data_.freqs[idx_] * 1000000);
+    settle_count_ = 0;
+    avg_count_ = 0;
+    avg_accum_ = 0;
+    lbl_freq_.set("F " + to_string_dec_uint(data_.freqs[idx_]) + "M");
+}
+
+void TinfoilHatScanView::begin_phase(bool baseline) {
+    step_ = baseline ? Step::ScanBaseline : Step::ScanHat;
+    idx_ = 0;
+    progress_.set_max(data_.count);
+    progress_.set_value(0);
+    scanning_ = true;
+    update_ui_for_step();
+    tune_current();
+}
+
+void TinfoilHatScanView::on_ok() {
+    switch (step_) {
+        case Step::Setup:
+            std::snprintf(data_.category, sizeof(data_.category), "%s",
+                          field_category_.selected_index() == 1 ? "Hybrid" : "Classic");
+            configure_radio();
+            begin_phase(true);
+            break;
+        case Step::HatPrompt:
+            begin_phase(false);
+            break;
+        case Step::Done: {
+            // replace() destroys this view before constructing the next, so copy
+            // data_ to a local (survives on the stack) — passing the member
+            // directly would be a use-after-free.
+            ScanData finished = data_;
+            nav_.replace<TinfoilHatResultsView>(std::move(finished), true);
+            break;
+        }
+        default:
+            break;  // ignore while scanning
+    }
+}
+
+void TinfoilHatScanView::on_stats(const ChannelStatistics& stats) {
+    if (!scanning_) return;
+    if (settle_count_ < SETTLE_MSGS) {
+        settle_count_++;
+        return;
+    }
+    avg_accum_ += stats.max_db;
+    avg_count_++;
+    lbl_power_.set("P " + to_string_dec_int(stats.max_db) + "dB");
+    if (avg_count_ < AVG_MSGS) return;
+
+    const float avg = (float)(avg_accum_ / (int)AVG_MSGS) + CALIBRATION_OFFSET_DB;
+    if (step_ == Step::ScanBaseline) {
+        data_.baseline_db[idx_] = avg;
+    } else {
+        data_.hat_db[idx_] = avg;
+        data_.valid[idx_] = true;
+    }
+
+    idx_++;
+    progress_.set_value(idx_);
+    if (idx_ >= data_.count) {
+        scanning_ = false;
+        if (step_ == Step::ScanBaseline) {
+            step_ = Step::HatPrompt;
+        } else {
+            // Don't navigate from inside the message handler (would free this
+            // view mid-dispatch). Stop the radio and wait for an OK press.
+            receiver_model.disable();
+            step_ = Step::Done;
+        }
+        update_ui_for_step();
+        return;
+    }
+    tune_current();
+}
+
+void TinfoilHatScanView::update_ui_for_step() {
+    const bool setup = (step_ == Step::Setup);
+    const bool scanning = (step_ == Step::ScanBaseline || step_ == Step::ScanHat);
+
+    field_category_.hidden(!setup);
+    lbl_prompt1_.hidden(scanning);
+    lbl_prompt2_.hidden(scanning);
+    progress_.hidden(setup);
+    lbl_freq_.hidden(!scanning);
+    lbl_power_.hidden(!scanning);
+    btn_ok_.hidden(scanning);
+
+    switch (step_) {
+        case Step::Setup:
+            lbl_step_.set("1/2 BASELINE");
+            lbl_prompt1_.set("Remove hat.");
+            lbl_prompt2_.set("Pick cat, OK.");
+            break;
+        case Step::ScanBaseline:
+            lbl_step_.set("SCAN BASELINE");
+            break;
+        case Step::HatPrompt:
+            lbl_step_.set("2/2 HAT SCAN");
+            lbl_prompt1_.set("Place hat on head.");
+            lbl_prompt2_.set("Press OK.");
+            break;
+        case Step::ScanHat:
+            lbl_step_.set("SCAN HAT");
+            break;
+        case Step::Done:
+            lbl_step_.set("DONE");
+            lbl_prompt1_.set("Test finished.");
+            lbl_prompt2_.set("OK = results.");
+            break;
+    }
+    set_dirty();
 }
 
 // ── Results ─────────────────────────────────────────────────────────────────

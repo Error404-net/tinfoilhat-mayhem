@@ -56,10 +56,12 @@ application_information_t _application_information_tinfoilhat = {
     /*.menu_location = */ app_location_t::GAMES,
     /*.desired_menu_position = */ -1,
 
-    // STAGE 1: no bundled baseband. A zero tag makes export_external_apps.py skip
-    // appending an M4 image, so the app loads at 0x10080000 (not pushed above an
-    // 18 KB baseband into the M4 scratch window). Radio comes back in a later stage.
-    /*.m4_app_tag = */ {0, 0, 0, 0},
-    /*.m4_app_offset = */ 0x00000000,
+    // STAGE 3: bundle the NFM-audio baseband (RSSI source). A non-zero tag makes
+    // export_external_apps.py append the M4 image, so memory_location becomes
+    // 0x10080000 + baseband_size and the app loads ABOVE the baseband. Required
+    // for RX: run_image(nfm_audio) then reloads that same image at scan time.
+    // This is the prime crash suspect vs the launching Stage 2 (no baseband).
+    /*.m4_app_tag = */ {'P', 'N', 'F', 'M'},  // NFM audio baseband
+    /*.m4_app_offset = */ 0x00000000,         // filled at compile time
 };
 }
