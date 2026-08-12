@@ -1,11 +1,12 @@
 /*
  * Tinfoil Hat Competition — Mayhem external app (UI).
  *
- * Standalone PortaPack H2/H4M app that runs the RF-attenuation test with no
- * host, WiFi, or Flask app. Baseline + hat sweep, saved to SD as CSV, on-device
- * chart, review, and a Classic/Hybrid leaderboard.
+ * STAGE 2 (rewrite/minimal-app): menu + Settings (persisted) + Results chart +
+ * CSV save, driven by a SYNTHETIC scan. No baseband, no receiver_model, no
+ * message pump yet — this isolates every non-radio suspect (File/CSV, settings,
+ * chart, multi-view nav) so a launch here means only the baseband remains.
  *
- * Scoring/CSV/leaderboard math lives in tinfoilhat_logic.hpp (host-tested).
+ * Fixed-size data (ScanData) lives in tinfoilhat_logic.hpp (host-tested).
  */
 #ifndef __UI_TINFOILHAT_H__
 #define __UI_TINFOILHAT_H__
@@ -17,62 +18,37 @@
 #include "receiver_model.hpp"
 #include "tinfoilhat_logic.hpp"
 #include "ui.hpp"
-#include "ui_menu.hpp"
 #include "ui_navigation.hpp"
 #include "ui_widget.hpp"
 
-#include <memory>
 #include <string>
-#include <vector>
 
 namespace ui::external_app::tinfoilhat {
 
-// Logic lives in this same namespace now (linker-section requirement — see
-// tinfoilhat_logic.hpp); keep the thl:: spelling used throughout.
 namespace thl = ::ui::external_app::tinfoilhat;
 
-// Compile-time tuning knobs. ponytail: settle/avg counts are message windows,
-// not ms; tune on real hardware if readings are noisy — promote to settings if
-// needed. Calibration offset cancels in baseline-hat, so it's cosmetic only.
-static constexpr uint8_t SETTLE_MSGS = 3;   // stat windows to skip after retune
-static constexpr uint8_t AVG_MSGS = 4;      // stat windows to average per freq
+// ponytail: settle/avg counts are stat-message windows, not ms — tune on real
+// hardware if readings are noisy. Calibration cancels in baseline-hat (cosmetic).
+static constexpr uint8_t SETTLE_MSGS = 3;
+static constexpr uint8_t AVG_MSGS = 4;
 static constexpr float CALIBRATION_OFFSET_DB = 0.f;
 
-// On-device chart is the dual-bar before/after only, to fit the 32KB
-// external-app cap; attenuation/line-overlay/table + export are in the web viewer.
-
-// One completed test: the active frequency list + per-freq results + metadata.
-struct TestData {
-    std::vector<uint16_t> freqs;
-    std::vector<thl::ScanResult> results;
-    std::string contestant;
-    std::string category{"Classic"};
-};
-
-// ── Reusable chart: draws one (or two overlaid) TestData in the current mode ──
-// Encoder scrolls the visible frequency window. Used by Results, Review, and
-// Grading head-to-head.
+// ── Reusable dual-bar chart over a ScanData (baseline vs hat per frequency) ──
 class ChartWidget : public Widget {
    public:
     ChartWidget(Rect parent_rect);
-
-    void set_data(const TestData* primary);
-
+    void set_data(const ScanData* d);
     void paint(Painter& painter) override;
     bool on_encoder(const EncoderEvent delta) override;
 
    private:
-    const TestData* primary_{nullptr};
-    size_t scroll_{0};  // first visible frequency index
-
+    const ScanData* data_{nullptr};
+    size_t scroll_{0};
     size_t visible_columns() const;
 };
 
-// ── Shared helpers (defined in .cpp) ────────────────────────────────────────
-// dB reading -> value with calibration applied.
-float apply_calibration(int32_t max_db);
-// Save a TestData to Tinfoil-Res/TH_????.csv; returns the saved filename ("" on fail).
-std::string save_test_csv(const TestData& data);
+// Save a ScanData to Tinfoil-Res/TH_????.csv; returns filename ("" on fail).
+std::string save_test_csv(const ScanData& data);
 
 // ── Menu (app entry) ────────────────────────────────────────────────────────
 class TinfoilHatMenuView : public View {
@@ -87,11 +63,11 @@ class TinfoilHatMenuView : public View {
     Text title_{{0, 24, screen_width, 16}, "TINFOIL HAT"};
     Button btn_start_{{16, 70, screen_width - 32, 36}, "Start Test"};
     Button btn_settings_{{16, 120, screen_width - 32, 36}, "Settings"};
-    Text lbl_viewer_{{0, 180, screen_width, 32}, "Leaderboard: see viewer.html"};
+    Text lbl_note_{{0, 176, screen_width, 16}, "Results -> viewer.html"};
     Button btn_back_{{16, 230, screen_width - 32, 36}, "Back"};
 };
 
-// ── Scan (category select -> baseline -> hat) ───────────────────────────────
+// ── Scan (category select -> baseline -> hat), driven by the stat message pump ─
 class TinfoilHatScanView : public View {
    public:
     TinfoilHatScanView(NavigationView& nav);
@@ -108,7 +84,7 @@ class TinfoilHatScanView : public View {
     int32_t lna_gain_{32};
     int32_t vga_gain_{32};
     int32_t rf_amp_{0};
-    int32_t freq_set_{0};  // 0 = FULL, 1 = FAST
+    int32_t freq_set_{0};
 
     app_settings::SettingsManager settings_{
         "tinfoilhat",
@@ -118,7 +94,7 @@ class TinfoilHatScanView : public View {
          {"amp"sv, &rf_amp_},
          {"freq_set"sv, &freq_set_}}};
 
-    TestData data_{};
+    ScanData data_{};
     Step step_{Step::Setup};
     size_t idx_{0};
     uint8_t settle_count_{0};
@@ -153,22 +129,19 @@ class TinfoilHatScanView : public View {
         }};
 };
 
-// ── Results (after a run) / generic chart viewer (Review) ───────────────────
+// ── Results (chart + CSV save) ──────────────────────────────────────────────
 class TinfoilHatResultsView : public View {
    public:
-    // save == true: write CSV (fresh run). save == false: just view (Review).
-    TinfoilHatResultsView(NavigationView& nav, TestData data, bool save);
+    TinfoilHatResultsView(NavigationView& nav, ScanData data, bool save);
     void focus() override;
     std::string title() const override { return "TinfoilHat"; }
 
    private:
     NavigationView& nav_;
-    TestData data_;
+    ScanData data_;
 
     void refresh_summary();
 
-    // On-screen summary kept minimal (name + avg); per-band and best/worst are
-    // in the saved CSV and the web viewer, to save code toward the 32KB cap.
     Text lbl_name_{{0, 20, screen_width, 16}, ""};
     Text lbl_avg_{{0, 42, screen_width, 16}, ""};
     ChartWidget chart_{{0, 90, screen_width, 156}};
@@ -176,14 +149,7 @@ class TinfoilHatResultsView : public View {
     Button btn_done_{{16, 258, screen_width - 32, 30}, "Done"};
 };
 
-// (On-device head-to-head compare removed to fit the 32KB external-app cap —
-//  the companion web viewer does multi-run compare via row multi-select.)
-
-// (Review+rename removed to fit the 32KB cap.)
-// (Leaderboard removed to fit the 32KB cap — full leaderboard with sort,
-//  filter, and head-to-head compare is in the companion viewer.html.)
-
-// ── Settings ────────────────────────────────────────────────────────────────
+// ── Settings (persisted via SettingsManager) ────────────────────────────────
 class TinfoilHatSettingsView : public View {
    public:
     TinfoilHatSettingsView(NavigationView& nav);
@@ -212,7 +178,6 @@ class TinfoilHatSettingsView : public View {
         {{2 * 8, 88}, "AMP:", Theme::getInstance()->fg_light->foreground},
         {{2 * 8, 120}, "Set:", Theme::getInstance()->fg_light->foreground}};
 
-    // LNA 0-40 (step 8), VGA 0-62 (step 2) — HackRF gain grids.
     NumberField field_lna_{{8 * 8, 40}, 3, {0, 40}, 8, ' '};
     NumberField field_vga_{{8 * 8, 64}, 3, {0, 62}, 2, ' '};
     OptionsField field_amp_{

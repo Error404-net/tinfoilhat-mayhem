@@ -1,5 +1,8 @@
 /*
  * Tinfoil Hat Competition — Mayhem external app (implementation).
+ *
+ * STAGE 2: menu + Settings + Results/chart + CSV, driven by a synthetic scan.
+ * No baseband/receiver_model/message pump — those return in Stage 3.
  */
 #include "ui_tinfoilhat.hpp"
 
@@ -10,49 +13,43 @@
 #include "ui_font_fixed_8x16.hpp"
 
 #include <algorithm>
-#include <cstdlib>
+#include <cstdio>
 
 using namespace portapack;
 
 namespace ui::external_app::tinfoilhat {
 
-// ── Shared helpers ──────────────────────────────────────────────────────────
-float apply_calibration(int32_t max_db) {
-    return (float)max_db + CALIBRATION_OFFSET_DB;
-}
-
-// Write a full CSV (header + rows + summary + bands + best/worst) to path.
-bool write_csv(const std::filesystem::path& path, const TestData& data) {
+// ── CSV ─────────────────────────────────────────────────────────────────────
+static bool write_csv(const std::filesystem::path& path, const ScanData& data) {
     File f;
     if (f.create(path)) return false;  // Optional<Error> truthy => failed
 
-    std::string name = data.contestant.empty() ? path.stem().string() : data.contestant;
+    std::string name = data.contestant[0] ? std::string(data.contestant) : path.stem().string();
     f.write_line("# contestant=" + name);
-    f.write_line("# category=" + data.category);
+    f.write_line(std::string("# category=") + data.category);
     f.write_line("# timestamp=" + to_string_datetime(rtc_time::now()));
     f.write_line("frequency_mhz,baseline_dbm,hat_dbm,attenuation_db");
 
-    for (size_t i = 0; i < data.results.size(); ++i)
-        f.write_line(thl::format_row(data.freqs[i], data.results[i]));
+    for (size_t i = 0; i < data.count; ++i)
+        f.write_line(thl::format_row(data.freqs[i], data.baseline_db[i], data.hat_db[i]));
 
-    f.write_line(thl::format_summary("AVERAGE", thl::mean_attenuation(data.results)));
+    f.write_line(thl::format_summary("AVERAGE", thl::mean_attenuation(data)));
 
     const thl::Band bands[] = {thl::Band::HF, thl::Band::VHF, thl::Band::UHF, thl::Band::SHF};
     const char* blabel[] = {"BAND_HF", "BAND_VHF", "BAND_UHF", "BAND_SHF"};
     for (int b = 0; b < 4; ++b)
-        f.write_line(thl::format_summary(
-            blabel[b], thl::band_mean(data.results, data.freqs.data(), bands[b])));
+        f.write_line(thl::format_summary(blabel[b], thl::band_mean(data, bands[b])));
 
-    int bi = thl::best_index(data.results);
-    int wi = thl::worst_index(data.results);
+    int bi = thl::best_index(data);
+    int wi = thl::worst_index(data);
     if (bi >= 0)
-        f.write_line(thl::format_freq_summary("BEST", data.freqs[bi], data.results[bi].attenuation()));
+        f.write_line(thl::format_freq_summary("BEST", data.freqs[bi], data.attenuation(bi)));
     if (wi >= 0)
-        f.write_line(thl::format_freq_summary("WORST", data.freqs[wi], data.results[wi].attenuation()));
+        f.write_line(thl::format_freq_summary("WORST", data.freqs[wi], data.attenuation(wi)));
     return true;
 }
 
-std::string save_test_csv(const TestData& data) {
+std::string save_test_csv(const ScanData& data) {
     ensure_directory(u"Tinfoil-Res");
     auto path = next_filename_matching_pattern(u"Tinfoil-Res/TH_????.csv");
     if (path.empty()) return "";
@@ -66,8 +63,8 @@ ChartWidget::ChartWidget(Rect parent_rect)
     set_focusable(true);
 }
 
-void ChartWidget::set_data(const TestData* primary) {
-    primary_ = primary;
+void ChartWidget::set_data(const ScanData* d) {
+    data_ = d;
     scroll_ = 0;
     set_dirty();
 }
@@ -78,8 +75,8 @@ size_t ChartWidget::visible_columns() const {
 }
 
 bool ChartWidget::on_encoder(const EncoderEvent delta) {
-    if (!primary_ || primary_->results.empty()) return false;
-    int n = (int)primary_->results.size();
+    if (!data_ || data_->count == 0) return false;
+    int n = (int)data_->count;
     int s = (int)scroll_ + delta;
     if (s < 0) s = 0;
     if (s > n - 1) s = n - 1;
@@ -91,15 +88,14 @@ bool ChartWidget::on_encoder(const EncoderEvent delta) {
 void ChartWidget::paint(Painter& painter) {
     const auto r = screen_rect();
     painter.fill_rectangle(r, Color::black());
-    if (!primary_ || primary_->results.empty()) {
+    if (!data_ || data_->count == 0) {
         painter.draw_string({r.left() + 4, r.top() + 4}, font::fixed_8x16,
                             Color::white(), Color::black(), "No data");
         return;
     }
-    // Dual bars: baseline (grey) vs hat (green) per frequency.
-    const int bottom = r.bottom() - 12;  // room for x labels
+    const int bottom = r.bottom() - 12;
     const int h = bottom - (r.top() + 2);
-    const size_t n = primary_->results.size();
+    const size_t n = data_->count;
     const size_t vis = visible_columns();
     const int colw = r.width() / (int)vis;
     const float DB_LO = -110.f, DB_HI = -10.f;
@@ -114,24 +110,23 @@ void ChartWidget::paint(Painter& painter) {
         size_t i = scroll_ + c;
         if (i >= n) break;
         const int x = r.left() + (int)c * colw;
-        const auto& s = primary_->results[i];
         const int bw = colw / 2 - 1;
-        const int yb = y_db(s.baseline_db);
-        const int yh = y_db(s.hat_db);
+        const int yb = y_db(data_->baseline_db[i]);
+        const int yh = y_db(data_->hat_db[i]);
         painter.fill_rectangle({x + 1, yb, bw, bottom - yb}, Color(120, 120, 120));
         painter.fill_rectangle({x + 1 + bw, yh, bw, bottom - yh}, Color::green());
 
         if ((c % 2) == 0) {
             painter.draw_string({x, bottom + 1}, font::fixed_8x16, Color(150, 150, 150),
-                                Color::black(), to_string_dec_uint(primary_->freqs[i]));
+                                Color::black(), to_string_dec_uint(data_->freqs[i]));
         }
     }
 }
 
-// ── Menu (entry) ────────────────────────────────────────────────────────────
+// ── Menu ────────────────────────────────────────────────────────────────────
 TinfoilHatMenuView::TinfoilHatMenuView(NavigationView& nav)
     : nav_{nav} {
-    add_children({&title_, &btn_start_, &btn_settings_, &lbl_viewer_, &btn_back_});
+    add_children({&title_, &btn_start_, &btn_settings_, &lbl_note_, &btn_back_});
 
     btn_start_.on_select = [this](Button&) { nav_.push<TinfoilHatScanView>(); };
     btn_settings_.on_select = [this](Button&) { nav_.push<TinfoilHatSettingsView>(); };
@@ -148,11 +143,7 @@ TinfoilHatScanView::TinfoilHatScanView(NavigationView& nav)
     add_children({&lbl_step_, &lbl_prompt1_, &lbl_prompt2_, &field_category_, &progress_,
                   &lbl_freq_, &lbl_power_, &btn_ok_, &btn_cancel_});
 
-    if (freq_set_ == 1)
-        data_.freqs.assign(thl::FREQS_FAST_MHZ.begin(), thl::FREQS_FAST_MHZ.end());
-    else
-        data_.freqs.assign(thl::FREQS_MHZ.begin(), thl::FREQS_MHZ.end());
-    data_.results.assign(data_.freqs.size(), thl::ScanResult{});
+    data_.load_freqs(freq_set_ == 1);
 
     btn_ok_.on_select = [this](Button&) { on_ok(); };
     btn_cancel_.on_select = [this](Button&) { nav_.pop(); };
@@ -190,7 +181,7 @@ void TinfoilHatScanView::tune_current() {
 void TinfoilHatScanView::begin_phase(bool baseline) {
     step_ = baseline ? Step::ScanBaseline : Step::ScanHat;
     idx_ = 0;
-    progress_.set_max(data_.freqs.size());
+    progress_.set_max(data_.count);
     progress_.set_value(0);
     scanning_ = true;
     update_ui_for_step();
@@ -200,7 +191,8 @@ void TinfoilHatScanView::begin_phase(bool baseline) {
 void TinfoilHatScanView::on_ok() {
     switch (step_) {
         case Step::Setup:
-            data_.category = (field_category_.selected_index() == 1) ? "Hybrid" : "Classic";
+            std::snprintf(data_.category, sizeof(data_.category), "%s",
+                          field_category_.selected_index() == 1 ? "Hybrid" : "Classic");
             configure_radio();
             begin_phase(true);
             break;
@@ -208,10 +200,10 @@ void TinfoilHatScanView::on_ok() {
             begin_phase(false);
             break;
         case Step::Done: {
-            // replace() pops (destroys) this view before constructing the next,
-            // so copy data_ to a local (survives on the stack) — passing the
-            // member directly would be a use-after-free.
-            TestData finished = data_;
+            // replace() destroys this view before constructing the next, so copy
+            // data_ to a local (survives on the stack) — passing the member
+            // directly would be a use-after-free.
+            ScanData finished = data_;
             nav_.replace<TinfoilHatResultsView>(std::move(finished), true);
             break;
         }
@@ -231,18 +223,17 @@ void TinfoilHatScanView::on_stats(const ChannelStatistics& stats) {
     lbl_power_.set("P " + to_string_dec_int(stats.max_db) + "dB");
     if (avg_count_ < AVG_MSGS) return;
 
-    const float avg = apply_calibration(avg_accum_ / (int)AVG_MSGS);
-    auto& r = data_.results[idx_];
+    const float avg = (float)(avg_accum_ / (int)AVG_MSGS) + CALIBRATION_OFFSET_DB;
     if (step_ == Step::ScanBaseline) {
-        r.baseline_db = avg;
+        data_.baseline_db[idx_] = avg;
     } else {
-        r.hat_db = avg;
-        r.valid = true;
+        data_.hat_db[idx_] = avg;
+        data_.valid[idx_] = true;
     }
 
     idx_++;
     progress_.set_value(idx_);
-    if (idx_ >= data_.freqs.size()) {
+    if (idx_ >= data_.count) {
         scanning_ = false;
         if (step_ == Step::ScanBaseline) {
             step_ = Step::HatPrompt;
@@ -296,9 +287,9 @@ void TinfoilHatScanView::update_ui_for_step() {
     set_dirty();
 }
 
-// ── Results / chart viewer ──────────────────────────────────────────────────
-TinfoilHatResultsView::TinfoilHatResultsView(NavigationView& nav, TestData data, bool save)
-    : nav_{nav}, data_{std::move(data)} {
+// ── Results ─────────────────────────────────────────────────────────────────
+TinfoilHatResultsView::TinfoilHatResultsView(NavigationView& nav, ScanData data, bool save)
+    : nav_{nav}, data_{data} {
     add_children({&lbl_name_, &lbl_avg_, &chart_, &lbl_saved_, &btn_done_});
 
     chart_.set_data(&data_);
@@ -319,12 +310,10 @@ void TinfoilHatResultsView::focus() {
 }
 
 void TinfoilHatResultsView::refresh_summary() {
-    lbl_name_.set(data_.contestant + " [" + data_.category + "]");
-    lbl_avg_.set("Avg " + to_string_dec_int((int)thl::mean_attenuation(data_.results)) + "dB");
-    // (per-band + best/worst live in the CSV and the web viewer)
+    lbl_name_.set(std::string(data_.contestant) + " [" + data_.category + "]");
+    lbl_avg_.set("Avg " + to_string_dec_int((int)thl::mean_attenuation(data_)) + "dB");
 }
 
-// ── Grading / leaderboard ───────────────────────────────────────────────────
 // ── Settings ────────────────────────────────────────────────────────────────
 TinfoilHatSettingsView::TinfoilHatSettingsView(NavigationView& nav)
     : nav_{nav} {
